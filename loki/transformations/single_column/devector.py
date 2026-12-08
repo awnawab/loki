@@ -5,6 +5,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import re
+
 from more_itertools import split_at
 
 from loki.analyse import dataflow_analysis_attached
@@ -67,10 +69,27 @@ class SCCDevectorTransformation(Transformation):
     """
 
     _separator_node_types = (ir.Loop, ir.Conditional, ir.MultiConditional)
+    _omp_simd = re.compile(r'^(?:end\s+)?simd\b', re.IGNORECASE)
 
     def __init__(self, horizontal, trim_vector_sections=False):
         self.horizontal = horizontal
         self.trim_vector_sections = trim_vector_sections
+
+    @classmethod
+    def _strip_omp_simd(cls, body):
+        """
+        Remove CPU SIMD directives before rewriting the horizontal loops.
+
+        Parameters
+        ----------
+        body : :any:`Section` or tuple of :any:`Node`
+            Kernel body or transformed driver-loop body.
+        """
+        pragma_map = {
+            p: None for p in FindNodes(ir.Pragma).visit(body)
+            if p.keyword.lower() == 'omp' and cls._omp_simd.match(p.content.lstrip())
+        }
+        return Transformer(pragma_map).visit(body) if pragma_map else body
 
     @classmethod
     def _add_separator(cls, node, section, separator_nodes):
@@ -232,8 +251,9 @@ class SCCDevectorTransformation(Transformation):
             Subroutine to apply this transformation to.
         """
 
-        # Remove all vector loops over the specified dimension
-        routine.body = RemoveLoopTransformer(dimension=self.horizontal).visit(routine.body)
+        # Remove CPU SIMD directives and vector loops over the horizontal dimension
+        body = self._strip_omp_simd(routine.body)
+        routine.body = RemoveLoopTransformer(dimension=self.horizontal).visit(body)
 
         # Extract vector-level compute sections from the kernel
         sections = self.extract_vector_sections(routine.body.body, self.horizontal)
@@ -263,10 +283,11 @@ class SCCDevectorTransformation(Transformation):
         with pragmas_attached(routine, ir.Loop, attach_pragma_post=True):
             driver_loops = find_driver_loops(section=routine.body, targets=targets)
 
-        # remove vector loops
+        # Only strip SIMD directives and vector loops inside the selected driver loops
         driver_loop_map = {}
         for loop in driver_loops:
-            new_driver_loop = RemoveLoopTransformer(dimension=self.horizontal).visit(loop.body)
+            body = self._strip_omp_simd(loop.body)
+            new_driver_loop = RemoveLoopTransformer(dimension=self.horizontal).visit(body)
             new_driver_loop = loop.clone(body=new_driver_loop)
             sections = self.extract_vector_sections(new_driver_loop.body, self.horizontal)
             if self.trim_vector_sections:
